@@ -46,7 +46,7 @@ Type in the launcher (≥ 2 characters, or any `=`-expression):
 | `10 km in mi`, `1 gb in mib`, `100 f in c`, `-10 c in f`, `1e9 b in gb`, `5 kg in pounds` | Unit conversion (SI + IEC bytes, length, mass, time, speed, temperature; signs and exponents included; tonnes are metric) — Enter copies the **numeric value** (the row shows the unit) |
 | `#ff0000`, `#0f0`, `#ff000080` | A colour answer row with a swatch painted from the colour itself: `rgb(255,0,0) · hsl(0,100%,50%)`, or `rgba(255,0,0,0.5) · hsl(…)` when the query carried an alpha channel — Enter copies the hex and shows a "Color copied!" pill |
 | `date`, `time`, `now`, `today` (+ `heure`) | Current date/time, kept ticking second-by-second while it is shown — Enter copies what is on screen |
-| any file/folder name | Matching **folders and files from `$HOME` in two blocks** (fd-powered, ~50 ms; hidden and gitignored paths skipped) — Enter opens (a folder in your file manager, a file in that type's default app), **Right/Tab on a folder browses into it**, **Ctrl+Enter reveals the containing folder**, **right-click or Ctrl+C copies the path** |
+| any file/folder name | Matching **folders and files from `$HOME` in two blocks** (fd-powered, ~50 ms; hidden and gitignored paths skipped) — Enter opens (a folder in your **default** file manager, a file in that type's default app), **Right/Tab on a folder browses into it**, **Ctrl+Enter reveals the containing folder**, **3-finger click / Super+click / Super+Ctrl+Enter opens the folder in a terminal at that location**, **right-click or Ctrl+C copies the path** |
 | words that appear inside files | A second tier of Baloo full-text hits, in their own block after the files, each marked `content · …` |
 | a word from an open window's title or app id | Open-window switcher rows — Enter focuses that window |
 | anything | A "Search the web for …" fallback row (DuckDuckGo) |
@@ -115,7 +115,7 @@ folder's contents, immediately — no click, no second step. Type to filter insi
 the folder, press Right again to go deeper. **Backspace/Left** (with an empty
 filter) or the `..` row go back up one level; going up from `$HOME` ends the
 browse and search resumes. Enter still opens a folder in your file manager, so
-"look inside here" and "hand this to Dolphin" stay separate actions.
+"look inside here" and "hand this to the file manager" stay separate actions.
 
 A browse listing ignores the five-entry search cap — it is a listing, not a
 search — and only stops at a guard of 120 folders / 240 files per level, saying
@@ -222,7 +222,7 @@ used to be hardcoded to KDE:
 
 **`More folders…` / `More files…`** hands the query to your file manager's own
 search. The file manager is **detected** (`dolphin`, `nautilus`, `thunar`,
-`nemo`, `pcmanfm`, `files` — first one installed wins), and only Dolphin has a
+`nemo`, `pcmanfm`, `files`, `strata` — first one installed wins), and only Dolphin has a
 real command-line search to hand a query to (KDE's `baloosearch` kioslave).
 GNOME Files is not an option however tempting: `nautilus --search` does not
 exist (its whole CLI is `--version/--new-window/--quit/--select`) and its
@@ -245,14 +245,33 @@ argument, so a command that needs quoted arguments belongs in a wrapper script
 never spliced into a command string. The web row is a URL, not a
 file, and stays on `xdg-open`.
 
-**A folder always goes to the file manager itself** (`dolphin <path>`,
-`nautilus <path>`, …), not through a resolver. Measured on the machine this was
-written for: `xdg-open` and `gio open` send a directory to Dolphin, but
-`kde-open` — which is right for *files* — sends it to **Gwenview**, because
-Gwenview also claims `inode/directory`. "Open this folder" means the file
-manager, so the file manager is what gets called. An explicit
+**A folder opens in your *default* file manager** — the one your desktop
+assigns to `inode/directory` (`xdg-mime query default inode/directory`), via
+`xdg-open`. On a machine with both Dolphin and Strata installed and Strata set
+as the default, that means Strata: the dolphin-first *detection* no longer
+decides folder opens. Measured here, in a Hyprland session where `xdg-open`
+takes the generic resolver path: `xdg-open` and `gio open` honor the configured
+directory default, while `kde-open` — right for *files* — hands a directory to
+**Gwenview**, because Gwenview also claims `inode/directory`. (In a full KDE
+session `xdg-open` delegates to `kde-open`, so that distinction is
+session-specific, not universal.) If the probe finds no `xdg-open`, the
+detected file manager is called directly instead. An explicit
 `fileOpenCommand` wins for folders too, so one setting still means one
 behaviour.
+
+**A folder opens in your terminal at that directory** on **3-finger click**
+(middle-click), **Super+click**, or **Super+Ctrl+Enter** (Super+KP_Enter where
+a numpad exists): the launcher closes and the terminal starts with the folder
+as its working directory. Middle-click / Super+click on a *file* row opens its
+containing folder in the terminal. The default spawn is
+`konsole --workdir <path>`: konsole's desktop entry has no `TerminalArgDir`, so
+the spec opener `xdg-terminal-exec --dir` falls back to `cd` + exec, and
+konsole's single-instance forwarding loses that cwd — the honoured flag is
+used directly instead. Set `terminalCommand` for another terminal. Two honest
+limits: konsole is not capability-probed yet (absent = silent no-op), and a
+compositor bind on bare SUPER+Return (a global terminal shortcut, say)
+consumes that chord before the launcher sees it — Super+Ctrl+Enter is the
+reliably free keyboard variant.
 
 ### Missing tools are reported, not silent
 
@@ -290,12 +309,13 @@ through first.
 | `fileTierLimit` | `5` | How many folders and how many files a capped block shows |
 | `uncappedFolderLimit` / `uncappedFileLimit` | `6` / `12` | What a block shows when there is no "more" row to earn the tighter cap: `capFileTier` off, or a file manager with no command-line search |
 | `contentTierLimit` | `3` | How many `content · …` rows survive their cap (only while `capFileTier` is on) |
-| `fileManagerCandidates` | `["dolphin","nautilus","thunar","nemo","pcmanfm","files"]` | File managers the probe looks for, most capable first; the first installed one decides the "more" row and the opener |
+| `fileManagerCandidates` | `["dolphin","nautilus","thunar","nemo","pcmanfm","files","strata"]` | File managers the probe looks for, most capable first; the first installed one decides the "more" row, the file opener, and the folder fallback (folder opens normally honor the MIME default) |
 | `browseDirLimit` / `browseFileLimit` | `120` / `240` | Per-level guard while browsing a folder |
 | `browseShowsIgnored` | `true` | While browsing, list gitignored entries and symlinks too |
 | `colorAnswers` | `true` | `#rrggbb` answer rows |
 | `fileManagerSearchCommand` | `""` (auto) | What the "more" rows run; every `%1` becomes the query as a shell-inert percent-encoded token (safe inside or outside quotes), and a command with no `%1` gets the query appended as a trailing argument. Empty means "use the detected file manager": Dolphin gets `dolphin 'baloosearch:?query=%1'`, everything else gets nothing (no CLI search exists). Its first word is also the first thing the capability probe checks. KDE's worker reads the term from `?query=`, not from the path — `baloosearch:/foo` would search for a *folder* named foo |
 | `fileOpenCommand` | `""` (auto) | How Enter opens a file row (argv, the path is appended): `kde-open` for Dolphin, `gio open` for the GTK file managers, `xdg-open` otherwise. Set e.g. `"gio open"` or `"kde-open"` to force one |
+| `terminalCommand` | `""` (auto) | How the terminal chords open a folder (argv, the folder is appended). Empty = `konsole --workdir <folder>` (hardcoded default, no availability probe yet); set e.g. `"alacritty --working-directory"` for another terminal |
 | `clipboardCommand` | `/usr/bin/wl-copy --type 'text/plain;charset=utf-8'` | Clipboard sink for every copy action (`--type` pinned so numerics can't sniff as octet-stream) |
 | `winClientsTtlMs` | `1000` | How long an `hyprctl clients` answer is reused instead of re-fetched |
 | `winClientsMaxAgeMs` | `10000` | How long window rows may still be derived from that cache (fail-closed ceiling) |
@@ -323,10 +343,15 @@ through first.
   ```
 
 - `wl-copy` and `wl-paste` (wl-clipboard) — copy actions and Ctrl+V paste
-- a file manager — `dolphin`, `nautilus`, `thunar`, `nemo`, `pcmanfm` or `files`
+- a file manager — `dolphin`, `nautilus`, `thunar`, `nemo`, `pcmanfm`, `files`
+  or `strata`
   (detected, not required): its own opener is used for Enter, and Dolphin's
   Baloo search powers the "more" rows. Without one, files still open and the
   blocks show their pre-pack limits
+- `konsole` — the terminal-at-folder chords (3-finger click / Super+click /
+  Super+Ctrl+Enter) spawn `konsole --workdir` by default; set `terminalCommand`
+  for another terminal. Not capability-probed yet: without konsole (or an
+  override) the chords are a silent no-op
 - optional: `kde-open` / `gio` / `xdg-open` — the opener, in that order of
   preference according to the detected file manager (`xdg-open` is the fallback)
 - optional: `baloosearch6` + a running Baloo index — content search tier

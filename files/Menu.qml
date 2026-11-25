@@ -204,7 +204,17 @@ Item {
   // File managers the probe looks for, most capable first. The first one
   // present is `fileManagerDetected`; a configured command's own binary is
   // probed too, so a custom command is never reported as "no file manager".
-  property var fileManagerCandidates: ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "files"]
+  // Strata (io.github.lgse.Strata) added so the default-FM machine with both
+  // Dolphin and Strata installs does not always default to Dolphin; folder
+  // opens nonetheless go through xdg-open to honor the MIME default (see
+  // openFolder), so detection here is mainly for the "more" search redirect.
+  property var fileManagerCandidates: ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "files", "strata"]
+  // Terminal-at-folder override (argv, the folder is appended). Empty =
+  // konsole --workdir <folder>, hardcoded for this machine — see the
+  // shortcut note in openFolderInTerminal (no availability probe yet).
+  // Set e.g. "alacritty --working-directory" or a wrapper script for other
+  // terminals.
+  property string terminalCommand: ""
   // Written by the probe. Empty = no file manager found.
   property string fileManagerDetected: ""
   // What the "more" rows actually run: the configured command, or the built-in
@@ -2585,6 +2595,27 @@ Item {
     } else if (key === Qt.Key_PageDown) {
       root.select(6)
     } else if ((key === Qt.Key_Return || key === Qt.Key_Enter)
+               && (modifiers & Qt.MetaModifier) && !root.dmenuActive
+               && root.cursorActive && displayModel.count > 0) {
+      // Super+Enter on a folder opens its default terminal at that directory —
+      // the keyboard twin of middle-click / Super+click. Non-folder rows fall
+      // through to normal activation so the chord never does something
+      // unrelated. Bare SUPER+Return is consumed by the global Terminal bind
+      // (hyprland.lua:133, konsole at $HOME) before QML sees it; Super+Ctrl+Enter
+      // is the reachable chord here (Super+KP_Enter too, where a numpad exists).
+      // Any Meta chord is accepted; Super+Ctrl+Enter owner-verified 2026-11-25.
+      var termRow = displayModel.get(root.selectedIndex)
+      if (termRow && termRow.kind === "file" && termRow.isFolder && termRow.target) {
+        root.recordFrecency(termRow.target)
+        applySerial = requestSerial
+        opened = false
+        filterText = ""
+        root.clearFileSearch()
+        root.openFolderInTerminal(termRow.target)
+      } else {
+        root.activateIndex(root.selectedIndex)
+      }
+    } else if ((key === Qt.Key_Return || key === Qt.Key_Enter)
                && (modifiers & Qt.ControlModifier) && !root.dmenuActive
                && root.cursorActive && displayModel.count > 0) {
       // Reveal the picked file row's containing folder (secondary action);
@@ -3061,7 +3092,8 @@ Item {
   function fileOpenOrder() {
     if (root.fileManagerDetected === "dolphin") return ["kde-open", "gio open", "xdg-open"]
     if (root.fileManagerDetected === "nautilus" || root.fileManagerDetected === "thunar"
-        || root.fileManagerDetected === "nemo" || root.fileManagerDetected === "pcmanfm")
+        || root.fileManagerDetected === "nemo" || root.fileManagerDetected === "pcmanfm"
+        || root.fileManagerDetected === "strata")
       return ["gio open", "xdg-open", "kde-open"]
     return ["xdg-open", "gio open", "kde-open"]
   }
@@ -3115,26 +3147,61 @@ Item {
     Util.execArgv(String(root.fileOpenCommandEffective || "xdg-open").trim().split(/\s+/).concat([target]))
   }
 
-  // A FOLDER goes straight to the detected file manager instead. "Open this
-  // folder" means the file manager, and a generic resolver cannot be trusted
-  // with a directory: measured here, xdg-open and gio open hand a folder to
-  // Dolphin, but kde-open — which IS right for files — opens it in Gwenview,
-  // because Gwenview also claims inode/directory. Only the file managers known
-  // to take a path this way are used; anything else falls back to openPath. An
-  // explicitly configured fileOpenCommand wins for folders too, so one setting
-  // still means one behaviour.
+  // A FOLDER goes to the *default* file manager via `xdg-open` so the MIME
+  // default `inode/directory` (e.g. Strata on this machine) is honored even
+  // when another file manager like Dolphin is also installed. Previous
+  // versions used the detected fileManager (dolphin-first probe) directly,
+  // which ignored the default when both were present. Measured here, in a
+  // Hyprland session where xdg-open takes the generic resolver path: xdg-open
+  // and gio open honor the configured directory default, while kde-open —
+  // right for *files* — hands a directory to Gwenview, which also claims
+  // inode/directory. (In a full KDE session xdg-open delegates to kde-open,
+  // so the distinction is session-specific, not universal.)
+  // An explicitly configured fileOpenCommand still wins (one setting).
   readonly property string folderOpenBinary: {
-    var known = ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "files"]
+    var known = ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "files", "strata"]
     return known.indexOf(root.fileManagerDetected) >= 0 ? root.fileManagerDetected : ""
   }
   function openFolder(path) {
     var target = String(path || "")
     if (!target) return
-    if (root.fileOpenCommand === "" && root.folderOpenBinary) {
+    if (root.fileOpenCommand !== "") {
+      root.openPath(target)
+      return
+    }
+    // Honor the desktop's default handler for inode/directory (Strata here).
+    // xdg-open is the spec-correct way to do so; it respects mimeapps.list
+    // `Default Applications` inode/directory. Fallback to the detected FM
+    // only if xdg-open is missing (probe says so).
+    if (root.binariesProbed && root.binaries.xdgopen === false && root.folderOpenBinary) {
       Util.execArgv([root.folderOpenBinary, target])
       return
     }
-    root.openPath(target)
+    Util.execArgv(["xdg-open", target])
+  }
+
+  // Open a folder in the DEFAULT TERMINAL at that directory.
+  // xdg-terminal-exec --dir=<dir> is the spec opener, but konsole's desktop
+  // entry has no TerminalArgDir, so it falls back to `cd $DIR; exec konsole`
+  // (/usr/bin/xdg-terminal-exec:1494) — and konsole (konsolerc
+  // UseSingleInstance=true) forwards to the running instance, losing the cwd:
+  // a "clear" konsole at $HOME (owner physical pass 2026-11-25). konsole
+  // --workdir <dir> is the honoured flag (--help verified) and opens AT the
+  // folder (owner physical pass: the terminal landed at the path passed).
+  // Konsole is this machine's default (~/.config/xdg-terminals.list). The path
+  // is argv, never spliced. Override with `terminalCommand`, e.g.
+  // "alacritty --working-directory", for other terminals.
+  function openFolderInTerminal(path) {
+    var target = String(path || "")
+    if (!target) return
+    if (root.terminalCommand !== "") {
+      Util.execArgv(String(root.terminalCommand).trim().split(/\s+/).concat([target]))
+      return
+    }
+    // shortcut: no konsole-availability probe — where konsole is absent this
+    // spawn fails silently; add a probe + xdg-terminal-exec fallback before
+    // shipping the pack to non-konsole machines (gate finding F2, deferred).
+    Util.execArgv(["konsole", "--workdir", target])
   }
 
   // The capped tier's "more" rows hand the query to the file manager's own
@@ -4172,6 +4239,10 @@ Item {
               required property string action
               required property int childCount
               required property bool disabled
+              // Folder-vs-file for the terminal chords; every producer sets it.
+              // Undeclared it resolved to undefined and every folder click
+              // opened its PARENT in the terminal (2026-11-25 physical pass).
+              required property bool isFolder
               // Colour chip for answer rows; every producer sets it (the id
               // `row` shadows the context role, so it must be declared here).
               required property string swatch
@@ -4318,7 +4389,7 @@ Item {
                 id: mouseArea
                 anchors.fill: parent
                 hoverEnabled: true
-                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
                 cursorShape: row.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
                 onEntered: root.selectFromPointer(row.index, row, {
                   x: mouseArea.mouseX,
@@ -4332,6 +4403,70 @@ Item {
                     if (row.kind === "file" && row.target)
                       root.copyRowPath(row.target, mouseArea.mapToItem(card, 0, 0).y)
                     return
+                  }
+                  if (mouse.button === Qt.MiddleButton) {
+                    // 3-finger click maps to MiddleButton via Hyprland
+                    // clickfinger_behavior=true (1/2/3 fingers = left/right/middle).
+                    if (row.kind === "file" && row.isFolder && row.target) {
+                      root.cursorActive = true
+                      root.selectedIndex = row.index
+                      root.recordFrecency(row.target)
+                      applySerial = requestSerial
+                      opened = false
+                      filterText = ""
+                      root.clearFileSearch()
+                      root.openFolderInTerminal(row.target)
+                    } else if (row.kind === "file" && !row.isFolder) {
+                      // Middle-click on a file opens its containing folder in
+                      // the terminal — the same reveal as Ctrl+Enter but with
+                      // the terminal instead of the file manager.
+                      var parent = row.target
+                      if (parent) {
+                        var slash = parent.lastIndexOf("/")
+                        parent = slash > 0 ? parent.substring(0, slash) : "/"
+                      }
+                      if (parent) {
+                        root.cursorActive = true
+                        root.selectedIndex = row.index
+                        applySerial = requestSerial
+                        opened = false
+                        filterText = ""
+                        root.clearFileSearch()
+                        root.openFolderInTerminal(parent)
+                      }
+                    }
+                    return
+                  }
+                  if ((mouse.modifiers & Qt.MetaModifier) !== 0 && mouse.button === Qt.LeftButton) {
+                    // Super+click on a folder opens its default terminal (file
+                    // rows: the containing folder). No compositor mouse bind is
+                    // loaded on this machine — the drag bind cited in earlier
+                    // comments lives only in unloaded stubs — so the click
+                    // reaches here (live binds verified 2026-11-25).
+                    if (row.kind === "file" && row.isFolder && row.target) {
+                      root.cursorActive = true
+                      root.selectedIndex = row.index
+                      root.recordFrecency(row.target)
+                      applySerial = requestSerial
+                      opened = false
+                      filterText = ""
+                      root.clearFileSearch()
+                      root.openFolderInTerminal(row.target)
+                      return
+                    }
+                    if (row.kind === "file" && !row.isFolder && row.target) {
+                      var p3 = row.target
+                      var s3 = p3.lastIndexOf("/")
+                      p3 = s3 > 0 ? p3.substring(0, s3) : "/"
+                      root.cursorActive = true
+                      root.selectedIndex = row.index
+                      applySerial = requestSerial
+                      opened = false
+                      filterText = ""
+                      root.clearFileSearch()
+                      root.openFolderInTerminal(p3)
+                      return
+                    }
                   }
                   if (row.disabled) return
                   root.cursorActive = true
