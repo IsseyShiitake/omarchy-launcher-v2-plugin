@@ -1,8 +1,10 @@
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "MenuModel.js" as MenuModel
 
@@ -37,7 +39,9 @@ Item {
 
     if (payload.fontFamily) root.fontFamily = payload.fontFamily
 
-    if (payload.mode === "select" || payload.mode === "input") {
+    if (payload.mode === "keybindings") {
+      root.openKeybindings()
+    } else if (payload.mode === "select" || payload.mode === "input") {
       root.openDmenu(payload)
     } else {
       root.openRoute(payload.initialMenu || payload.menu || "root")
@@ -51,6 +55,7 @@ Item {
   function refresh() {
     defaultMenuFile.reload()
     userMenuFile.reload()
+    root.refreshKeybindings()
     return "ok"
   }
 
@@ -64,11 +69,23 @@ Item {
   property string userMenuPath: Quickshell.env("HOME") + "/.config/omarchy/extensions/omarchy-menu.jsonc"
   property var defaultMenuItems: []
   property var userMenuItems: []
+  // Each source settles once (loaded or genuinely absent); the guard batch
+  // waits for both so it runs once at startup, not once per menu file.
+  property bool defaultMenuSettled: false
+  property bool userMenuSettled: false
   property bool opened: false
   property string mode: "menu"
-  readonly property bool dmenuActive: mode === "select" || mode === "input"
+  readonly property bool dmenuActive: mode === "select" || mode === "input" || mode === "keybindings"
   property string dmenuPrompt: ""
   property var dmenuOptions: []
+  // Keybindings browser state: the records (one per bind) are preloaded once
+  // after startup and refreshed on Hyprland config/layout reloads, so the
+  // view opens on warm data with no subprocess in the open path.
+  property string keybindingsRaw: ""
+  property var keybindingsEntries: []
+  property var keybindingsOptions: []
+  property bool keybindingsLoaded: false
+  property bool keybindingsRefreshPending: false
   property string selectionFile: ""
   property string doneFile: ""
   property int dmenuWidth: 300
@@ -306,14 +323,16 @@ Item {
   // Bound to the central [menu] section in shell.toml via Color.qml.
   // Each color already includes its alpha companion (composed in the
   // singleton), so consumers can drop them straight into a Rectangle.
-  property color background: Color.menu.background
-  property color foreground: Color.menu.text
-  property color border: Color.menu.border
+  // Qualified through the Commons alias: Qt 6.12's stricter singleton
+  // resolution can fail the bare unqualified form.
+  property color background: Commons.Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color border: Commons.Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
-  property color scrim: Color.menu.scrim
-  property color selectedBackground: Color.menu.selectedBackground
-  property color selectedText: Color.menu.selectedText
-  property color selectedBorder: Color.menu.selectedBorder
+  property color scrim: Commons.Color.menu.scrim
+  property color selectedBackground: Commons.Color.menu.selectedBackground
+  property color selectedText: Commons.Color.menu.selectedText
+  property color selectedBorder: Commons.Color.menu.selectedBorder
   property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", selectedBorder, 0)
   readonly property real rowReservedBorderLeft: Border.left(selectedBorderSpec)
   readonly property real rowReservedBorderRight: Border.right(selectedBorderSpec)
@@ -369,6 +388,14 @@ Item {
   function runAction(action) {
     var command = String(action || "")
     if (!command) return
+
+    // The keybindings browser lives in this menu: its bin name, bare and
+    // argument-less (the tmux/herdr variants carry arguments and stay
+    // external), opens this view instead of the bin's own dmenu fallback.
+    if (command === "omarchy-menu-keybindings") {
+      root.openKeybindings()
+      return
+    }
 
     var summon = MenuModel.summonAction(command)
     if (summon && root.shell && root.shell.summon(summon.id, summon.payload)) return
@@ -474,7 +501,10 @@ Item {
     root.items = mergedMenu.items
     root.itemOrder = mergedMenu.itemOrder
     root.rowsLoaded = true
-    root.evaluateGuards()
+    // The batch costs real time; run it once both sources have settled rather
+    // than once per file load. A source that failed still settles (its file is
+    // genuinely absent), and the second settle triggers the deferred batch.
+    if (root.defaultMenuSettled && root.userMenuSettled) root.evaluateGuards()
     if (root.opened) {
       root.rebuildDisplay()
       if (!root.dmenuActive) {
@@ -2749,6 +2779,16 @@ Item {
       }
       if (index < 0 || index >= displayModel.count) return
       var picked = displayModel.get(index)
+      if (root.mode === "keybindings") {
+        // itemId is "dmenu.<record index>": dispatch that record's binding.
+        var kbEntry = root.keybindingsEntries[Number(picked.itemId.substring(6))]
+        applySerial = requestSerial
+        opened = false
+        filterText = ""
+        if (kbEntry && kbEntry.dispatcher)
+          Util.execArgv([root.omarchyPath + "/bin/omarchy-menu-keybindings", "--dispatch", kbEntry.dispatcher, kbEntry.arg])
+        return
+      }
       root.applyDmenuSelection(picked.detail ? picked.label + "\t" + picked.detail : picked.label)
       return
     }
@@ -2947,15 +2987,80 @@ Item {
 
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
+
+  // ------------------------------------------------------- keybindings view
+  //
+  // The same filter list the dmenu modes use, fed from
+  // `omarchy-menu-keybindings --records` instead of a caller's options.
+  // Enter dispatches the row's binding back through the bin (its dispatcher
+  // knows the Hyprland-version quirks a raw `hyprctl dispatch` would trip
+  // on). The menu row whose action is the bare bin opens this view instead
+  // of forking the bin's own dmenu; a bin without the --records flag (an
+  // older omarchy) never loads records, and that row keeps its old
+  // exec-fallback behaviour.
+
+  function keybindingsTitle() {
+    var entry = root.item("learn.keybindings")
+    return (entry && entry.label) ? entry.label : "Keybindings"
+  }
+
+  function refreshKeybindings() {
+    if (keybindingsProc.running) {
+      root.keybindingsRefreshPending = true
+      return
+    }
+    root.keybindingsRefreshPending = false
+    keybindingsProc.collected = ""
+    // Guarded invocation: a bin without the --records branch (an omarchy
+    // update restored the stock one, or it is missing) would fall through to
+    // its own INTERACTIVE dmenu here — one stray menu per shell start. grep
+    // for the branch first (exit 97 = unsupported); the flag text only
+    // exists in the vendored bin.
+    keybindingsProc.command = ["bash", "-c",
+      'grep -q -- "--records" "$1" || exit 97\nexec "$1" --records',
+      "omarchy-menu-keybindings", root.omarchyPath + "/bin/omarchy-menu-keybindings"]
+    keybindingsProc.running = true
+  }
+
+  function openKeybindings() {
+    requestSerial += 1
+    mode = "keybindings"
+    dmenuPrompt = root.keybindingsTitle()
+    dmenuOptions = root.keybindingsOptions
+    selectionFile = ""
+    doneFile = ""
+    requestActive = false
+    dmenuWidth = 800
+    dmenuMaxHeight = 500
+    activeMenu = "root"
+    navStack = []
+    browseRoot = ""
+    filterText = ""
+    root.clearFileSearch()
+    selectedIndex = 0
+    cursorPinned = false
+    cursorActive = true
+    root.disarmPointer()
+    // Fresh geometry: the records may still be loading, so the card must be
+    // allowed to find its own height (freezeCardTop holds off until they land).
+    panel.cardTop = -1
+    panel.maxRowsHeight = -1
+    opened = true
+    rebuildDisplay()
+    keybindingsPreloadTimer.stop()
+    root.refreshKeybindings()
+
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
   // The capability probe runs once, at shell start.
   Component.onCompleted: {
     root.probeBinaries()
-    // Opt into the overlay's post-close geometry hold, so the card's 200 ms
-    // fade-out can play before the surface parks to 1x1. The hold is opt-in
-    // because it keeps the surface fullscreen AND contentItem visible, which
-    // would leave an opaque scrim on screen for consumers that draw one
-    // without binding it to `shown` (the emoji picker, the clipboard history,
-    // the reminder flow, the wifi-QR panel).
+    // Opt into the overlay's post-close hold, so the card's 200 ms fade-out
+    // can play before the surface unmaps. The hold is opt-in because it keeps
+    // the surface mapped AND its content visible, which would leave an opaque
+    // scrim on screen for consumers that draw one without binding it to
+    // `shown` (the emoji picker, the clipboard history, the reminder flow,
+    // the wifi-QR panel).
     //
     // Guarded, because in plugin mode the overlay is the STOCK one, which has
     // no hideHoldMs property: reading an unknown property yields undefined
@@ -3803,6 +3908,68 @@ Item {
     }
   }
 
+  // Keep keybinding records warm in memory so the view opens on the first
+  // frame with no subprocess in the open path. Preloaded once after startup
+  // settles and refreshed on Hyprland config/layout changes or menu refreshes.
+  // A bin without --records (older omarchy) exits non-zero: nothing parses,
+  // keybindingsLoaded stays false, and the menu row keeps its exec fallback.
+  Process {
+    id: keybindingsProc
+    property string collected: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: keybindingsProc.collected = text
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 0 && exitStatus === 0 && keybindingsProc.collected.length > 0) {
+        var firstLoad = !root.keybindingsLoaded
+        if (keybindingsProc.collected !== root.keybindingsRaw) {
+          var parsed = MenuModel.parseKeybindingsRecords(keybindingsProc.collected)
+          root.keybindingsRaw = keybindingsProc.collected
+          root.keybindingsEntries = parsed.entries
+          root.keybindingsOptions = parsed.options
+          root.keybindingsLoaded = true
+          if (root.opened && root.mode === "keybindings") {
+            if (firstLoad) {
+              panel.cardTop = -1
+              panel.maxRowsHeight = -1
+            }
+            root.dmenuOptions = root.keybindingsOptions
+            root.rebuildDisplay()
+          }
+        } else if (firstLoad) {
+          root.keybindingsLoaded = true
+        }
+      }
+      if (root.keybindingsRefreshPending) Qt.callLater(function() { root.refreshKeybindings() })
+    }
+  }
+
+  Timer {
+    id: keybindingsPreloadTimer
+    interval: 1000
+    repeat: false
+    running: true
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Timer {
+    id: keybindingsRefreshTimer
+    interval: 250
+    repeat: false
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!event || !event.name) return
+      var name = String(event.name)
+      if (name === "configreloaded" || name.indexOf("activelayout") !== -1)
+        keybindingsRefreshTimer.restart()
+    }
+  }
+
   // The JSONC sources are watched so live edits to the default file (or the
   // user extension at ~/.config/omarchy/extensions/omarchy-menu.jsonc) take
   // effect without restarting the shell.
@@ -3811,8 +3978,18 @@ Item {
     path: root.defaultMenuPath
     watchChanges: true
     printErrors: false
-    onLoaded: { root.defaultMenuItems = root.parseMenuJsonc(text()); root.rebuildItemsFromSources() }
-    onLoadFailed: console.warn("[launcher] default menu not found at " + root.defaultMenuPath + " — the launcher will stay empty")
+    onLoaded: {
+      root.defaultMenuItems = MenuModel.keepMenuRows(root.defaultMenuItems, text(), true)
+      root.defaultMenuSettled = true
+      root.rebuildItemsFromSources()
+    }
+    // Absent is settled (the launcher stays empty); a half-written read is
+    // not — keepMenuRows held the previous rows and the file watcher reloads.
+    onLoadFailed: {
+      console.warn("[launcher] default menu not found at " + root.defaultMenuPath + " — the launcher will stay empty")
+      root.defaultMenuSettled = true
+      if (root.userMenuSettled) root.evaluateGuards()
+    }
     onFileChanged: reload()
   }
 
@@ -3821,8 +3998,12 @@ Item {
     path: root.userMenuPath
     watchChanges: true
     printErrors: false
-    onLoaded: { root.userMenuItems = root.parseMenuJsonc(text()); root.rebuildItemsFromSources() }
-    onLoadFailed: { root.userMenuItems = []; root.rebuildItemsFromSources() }
+    onLoaded: {
+      root.userMenuItems = MenuModel.keepMenuRows(root.userMenuItems, text(), false)
+      root.userMenuSettled = true
+      root.rebuildItemsFromSources()
+    }
+    onLoadFailed: { root.userMenuItems = []; root.userMenuSettled = true; root.rebuildItemsFromSources() }
     onFileChanged: reload()
   }
 
@@ -4042,6 +4223,9 @@ Item {
     readonly property int centeredTop: Math.max(Style.gapsOut, Math.round((height - root.cardHeight) / 2))
     readonly property int effectiveCardTop: cardTop >= 0 ? cardTop : centeredTop
     function freezeCardTop() {
+      // Keybindings: the card's height is not real until the records land, so
+      // freezing now would pin a wrong top edge and a too-small row ceiling.
+      if (root.mode === "keybindings" && !root.keybindingsLoaded) return
       if (shown && cardTop < 0) {
         cardTop = effectiveCardTop
         maxRowsHeight = root.visibleRowsHeight
@@ -4516,7 +4700,11 @@ Item {
           Column {
             anchors.centerIn: parent
             spacing: Style.space(8)
+            // The keybindings view's first load is not an empty result — the
+            // records subprocess is still running; the empty glyph would
+            // flash before they land.
             visible: displayModel.count === 0 && root.mode !== "input"
+              && !(root.mode === "keybindings" && keybindingsProc.running && !root.keybindingsLoaded)
 
             Text {
               text: "󰈉"
