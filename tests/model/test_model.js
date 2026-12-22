@@ -275,7 +275,16 @@ eq("descriptionTextMatches missing term", M.descriptionTextMatches("foo baz", "f
   const con = mk("a.con", "Not Preflight", "action");
   check("searchScore: prefix beats contains", M.searchScore(items, pre, "pre") < M.searchScore(items, con, "pre"));
   const exactRoot = mk("a.x", "Zoom", "menu");
-  check("searchScore: exact root menu scores (2 + the menu bonus) * 1000", M.searchScore(items, exactRoot, "zoom") === 4*1000, M.searchScore(items, exactRoot, "zoom"));
+  const exactAction = mk("a.y", "Zoom", "action");
+  check("searchScore: exact root action outranks exact root menu",
+        M.searchScore(items, exactAction, "zoom") < M.searchScore(items, exactRoot, "zoom"),
+        { action: M.searchScore(items, exactAction, "zoom"), menu: M.searchScore(items, exactRoot, "zoom") });
+  const shallow = mk("shallow", "Same", "action"); shallow.order = 100;
+  const deep = mk("deep", "Same", "action", "a");
+  const rankItems = { root: items.root, a: { id: "a", parent: "root", label: "A" }, shallow, deep };
+  check("searchScore: depth outranks source order",
+        M.searchScore(rankItems, shallow, "sam") < M.searchScore(rankItems, deep, "sam"),
+        { shallow: M.searchScore(rankItems, shallow, "sam"), deep: M.searchScore(rankItems, deep, "sam") });
   const t1 = mk("a.t1", "Same", "action"); t1.order = 1;
   const t2 = mk("a.t2", "Same", "action"); t2.order = 2;
   check("searchScore: order breaks ties", M.searchScore(items, t1, "same") < M.searchScore(items, t2, "same"));
